@@ -5,6 +5,7 @@ const rateLimit = require('express-rate-limit')
 const cron = require('node-cron')
 const { createClient } = require('@supabase/supabase-js')
 const ws = require('ws')
+const crypto = require('crypto')
 
 const app = express()
 app.set('trust proxy', 1)
@@ -213,6 +214,36 @@ app.post('/verify-subscription', async (req, res) => {
   }
 })
 
+// Sign in with Apple — revocare la stergerea contului (Apple TN3194).
+// Secretele vin DOAR din Railway: APPLE_TEAM_ID, APPLE_SIWA_KEY_ID, APPLE_SIWA_PRIVATE_KEY.
+const APPLE_CLIENT_ID = 'ro.juridico.app'
+function appleClientSecret() {
+  const { APPLE_TEAM_ID, APPLE_SIWA_KEY_ID, APPLE_SIWA_PRIVATE_KEY } = process.env
+  if (!APPLE_TEAM_ID || !APPLE_SIWA_KEY_ID || !APPLE_SIWA_PRIVATE_KEY) return null
+  const b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url')
+  const now = Math.floor(Date.now() / 1000)
+  const date = b64({ alg: 'ES256', kid: APPLE_SIWA_KEY_ID }) + '.' +
+    b64({ iss: APPLE_TEAM_ID, iat: now, exp: now + 300, aud: 'https://appleid.apple.com', sub: APPLE_CLIENT_ID })
+  const cheie = APPLE_SIWA_PRIVATE_KEY.replace(/\\n/g, '\n')
+  const semn = crypto.sign('sha256', Buffer.from(date), { key: cheie, dsaEncoding: 'ieee-p1363' }).toString('base64url')
+  return date + '.' + semn
+}
+async function revocaApple(cod) {
+  const secret = appleClientSecret()
+  if (!secret) throw new Error('variabilele Apple lipsesc pe server')
+  const post = (url, campuri) => fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: APPLE_CLIENT_ID, client_secret: secret, ...campuri }),
+    signal: AbortSignal.timeout(10000),
+  })
+  const r1 = await post('https://appleid.apple.com/auth/token', { code: cod, grant_type: 'authorization_code' })
+  const j1 = await r1.json().catch(() => ({}))
+  if (!r1.ok || !j1.refresh_token) throw new Error(`token ${r1.status} ${j1.error || ''}`)
+  const r2 = await post('https://appleid.apple.com/auth/revoke', { token: j1.refresh_token, token_type_hint: 'refresh_token' })
+  if (!r2.ok) throw new Error(`revoke ${r2.status}`)
+}
+
 // Stergere cont — definit INAINTE de requireAuth (userii cu trial expirat trebuie
 // sa poata sterge contul chiar daca nu trec gate-ul de abonament).
 app.post('/delete-account', async (req, res) => {
@@ -227,6 +258,16 @@ app.post('/delete-account', async (req, res) => {
   if (authErr || !user) return res.status(401).json({ error: 'Unauthorized' })
 
   try {
+    // Apple: revocare (decizie user 28 nov 2026: daca esueaza, contul se sterge oricum; eroarea ramane in log)
+    const areApple = (user.identities || []).some(i => i.provider === 'apple')
+    const codApple = typeof req.body?.apple_authorization_code === 'string' ? req.body.apple_authorization_code.slice(0, 2048) : ''
+    if (codApple) {
+      try { await revocaApple(codApple); console.log(`[delete-account] Apple revocat: ${user.id}`) }
+      catch (e) { console.error(`[delete-account] Revocare Apple ESUATA (cont sters oricum) ${user.id}:`, e.message) }
+    } else if (areApple) {
+      console.warn(`[delete-account] Cont Apple fara cod de revocare (app vechi/Android): ${user.id}`)
+    }
+
     // Sterge fisierele din storage bucket 'documente' inainte de deleteUser
     const { data: files } = await supabaseAdmin.storage
       .from('documente')
